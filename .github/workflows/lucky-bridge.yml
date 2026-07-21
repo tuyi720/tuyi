@@ -1,0 +1,155 @@
+name: lucky
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+  issues:
+    types: [opened, labeled, assigned]
+  pull_request_review:
+    types: [submitted]
+
+jobs:
+  lucky:
+    if: |
+      (github.event_name == 'issue_comment' && (
+        contains(github.event.comment.body, '@lucky') ||
+        contains(github.event.comment.body, '@luckyapi') ||
+        contains(github.event.comment.body, '/lucky') ||
+        contains(github.event.comment.body, '/fix') ||
+        contains(github.event.comment.body, '/review')
+      )) ||
+      (github.event_name == 'pull_request_review_comment' && (
+        contains(github.event.comment.body, '@lucky') ||
+        contains(github.event.comment.body, '@luckyapi') ||
+        contains(github.event.comment.body, '/lucky') ||
+        contains(github.event.comment.body, '/fix') ||
+        contains(github.event.comment.body, '/review')
+      )) ||
+      (github.event_name == 'pull_request_review' && (
+        contains(github.event.review.body, '@lucky') ||
+        contains(github.event.review.body, '@luckyapi') ||
+        contains(github.event.review.body, '/lucky') ||
+        contains(github.event.review.body, '/review')
+      )) ||
+      (github.event_name == 'issues' && (
+        contains(github.event.issue.body, '@lucky') ||
+        contains(github.event.issue.body, '@luckyapi') ||
+        contains(github.event.issue.title, '@lucky') ||
+        contains(github.event.issue.title, '@luckyapi') ||
+        github.event.label.name == 'lucky-auto'
+      ))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: read
+    env:
+      LUCKY_BRIDGE_URL: ${{ secrets.LUCKY_BRIDGE_URL }}
+      LUCKY_BRIDGE_TOKEN: ${{ secrets.LUCKY_BRIDGE_TOKEN }}
+      LUCKY_ALLOWED_USERS: ${{ vars.LUCKY_ALLOWED_USERS }}
+      LUCKY_BASE_BRANCH: ${{ vars.LUCKY_BASE_BRANCH || 'dev' }}
+      LUCKY_HEAD_BRANCH_PREFIX: ${{ vars.LUCKY_HEAD_BRANCH_PREFIX || 'lucky/issue-' }}
+      LUCKY_COMMAND: ${{ github.event.comment.body || github.event.review.body || github.event.issue.body || github.event.pull_request.title }}
+    steps:
+      - name: Check trigger permission
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const payload = context.payload
+            const issue = payload.issue || payload.pull_request
+            const association =
+              payload.comment?.author_association ||
+              payload.review?.author_association ||
+              issue?.author_association ||
+              'NONE'
+            const actor = context.actor
+            const allowedAssociations = new Set(['OWNER', 'MEMBER', 'COLLABORATOR'])
+            const labelTrigger =
+              context.eventName === 'issues' &&
+              payload.action === 'labeled' &&
+              payload.label?.name === 'lucky-auto'
+            const allowedUsers = (process.env.LUCKY_ALLOWED_USERS || '')
+              .split(',')
+              .map(user => user.trim())
+              .filter(Boolean)
+
+            if (allowedUsers.length > 0 && !allowedUsers.includes(actor)) {
+              core.setFailed('Actor ' + actor + ' is not in LUCKY_ALLOWED_USERS.')
+              return
+            }
+
+            if (!allowedAssociations.has(association) && !labelTrigger) {
+              core.setFailed(
+                'lucky can only be triggered by repository collaborators, members, owners, or a lucky-auto label event.',
+              )
+              return
+            }
+
+            core.info('lucky trigger approved for ' + actor + ' (' + association + ').')
+
+      - name: Dispatch to lucky
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$LUCKY_BRIDGE_URL" ] || [ -z "$LUCKY_BRIDGE_TOKEN" ]; then
+            echo "::error::Set LUCKY_BRIDGE_URL and LUCKY_BRIDGE_TOKEN repository secrets before using lucky."
+            exit 1
+          fi
+
+          ISSUE_NUMBER="${{ github.event.issue.number || github.event.pull_request.number }}"
+          COMMENT_URL="${{ github.event.comment.html_url || github.event.review.html_url || github.event.issue.html_url || github.event.pull_request.html_url }}"
+          REPOSITORY="${{ github.repository }}"
+
+          gh label create lucky-working --repo "$REPOSITORY" --color F59E0B --description "lucky is working on this issue" || true
+          gh label create lucky-pr-opened --repo "$REPOSITORY" --color 0E8A16 --description "lucky opened a pull request" || true
+          gh label create needs-human --repo "$REPOSITORY" --color B60205 --description "lucky needs human help" || true
+
+          gh issue edit "$ISSUE_NUMBER" --repo "$REPOSITORY" --add-label lucky-working || true
+          cat > lucky-working-comment.md <<LUCKY_COMMENT
+          lucky is working on this request.
+
+          Plan:
+          - Read the issue or PR context
+          - Start a lucky-managed agent session
+          - Branch from $LUCKY_BASE_BRANCH
+          - Run the configured checks
+          - Open a PR back to $LUCKY_BASE_BRANCH or report why human help is needed
+          LUCKY_COMMENT
+          gh issue comment "$ISSUE_NUMBER" --repo "$REPOSITORY" --body-file lucky-working-comment.md
+
+          jq -n             --arg repository "$REPOSITORY"             --arg event_name "${{ github.event_name }}"             --arg action "${{ github.event.action }}"             --arg actor "${{ github.actor }}"             --arg issue_number "$ISSUE_NUMBER"             --arg comment_url "$COMMENT_URL"             --arg command "$LUCKY_COMMAND"             --arg base_branch "$LUCKY_BASE_BRANCH"             --arg head_branch_prefix "$LUCKY_HEAD_BRANCH_PREFIX"             '{
+              repository: $repository,
+              event_name: $event_name,
+              action: $action,
+              actor: $actor,
+              issue_number: ($issue_number | tonumber),
+              comment_url: $comment_url,
+              command: $command,
+              base_branch: $base_branch,
+              head_branch_prefix: $head_branch_prefix,
+              status_labels: {
+                working: "lucky-working",
+                pr_opened: "lucky-pr-opened",
+                needs_human: "needs-human"
+              }
+            }' > lucky-event.json
+
+          response="$(curl -fsS             -X POST "$LUCKY_BRIDGE_URL/github/events"             -H "Authorization: Bearer $LUCKY_BRIDGE_TOKEN"             -H "Content-Type: application/json"             --data @lucky-event.json)"
+          printf '%s' "$response" > lucky-response.json
+
+          pr_url="$(jq -r '.pr_url // .pull_request_url // empty' lucky-response.json 2>/dev/null || true)"
+          session_url="$(jq -r '.session_url // empty' lucky-response.json 2>/dev/null || true)"
+
+          if [ -n "$pr_url" ]; then
+            gh issue edit "$ISSUE_NUMBER" --repo "$REPOSITORY" --remove-label lucky-working --add-label lucky-pr-opened || true
+            gh issue comment "$ISSUE_NUMBER" --repo "$REPOSITORY" --body "lucky opened a PR: $pr_url"
+          elif [ -n "$session_url" ]; then
+            gh issue comment "$ISSUE_NUMBER" --repo "$REPOSITORY" --body "lucky accepted the request and started a [background session]($session_url). lucky will post the final result or a visible error back to this thread."
+          else
+            gh issue comment "$ISSUE_NUMBER" --repo "$REPOSITORY" --body "lucky accepted the request. Watch this issue for status updates."
+          fi
